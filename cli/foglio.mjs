@@ -71,7 +71,8 @@ __export(userConfig_exports, {
   userDir: () => userDir
 });
 import { execFile } from "node:child_process";
-import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -100,9 +101,29 @@ async function readJson(path) {
 }
 async function writePrivate(path, text) {
   await mkdir(join(path, ".."), { recursive: true, mode: 448 });
-  const isNew = await stat(path).then(() => false, () => true);
-  await writeFile(path, text, { encoding: "utf8", mode: 384 });
-  if (isNew) await restrictFile(path);
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(tmp, text, { encoding: "utf8", mode: 384 });
+    await restrictFile(tmp);
+    for (let i = 0; ; i++) {
+      try {
+        await rename(tmp, path);
+        return;
+      } catch (e) {
+        if (i >= 40 || !["EPERM", "EACCES", "EBUSY"].includes(e.code ?? "")) throw e;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
+  } finally {
+    await rm(tmp, { force: true });
+  }
+}
+function refreshTokenOf(value) {
+  try {
+    return JSON.parse(value ?? "null")?.refresh_token;
+  } catch {
+    return void 0;
+  }
 }
 function agentFile(name) {
   if (!/^[a-z0-9][a-z0-9-]{1,31}$/.test(name)) throw new Error(`nome agente "${name}" non valido (minuscole, cifre e trattini, da 2 a 32 caratteri)`);
@@ -151,14 +172,16 @@ var init_userConfig = __esm({
         return { url, anonKey };
       }
       /** Archivio chiave/valore con l'interfaccia che `supabase-js` si aspetta per la sessione (access e refresh token). */
-      sessionStorage(agent) {
+      sessionStorage(agent, rejected = /* @__PURE__ */ new Set()) {
         const file = this.sessionPath(agent);
         const read2 = async () => await readJson(file) ?? {};
         return {
           getItem: async (k) => (await read2())[k] ?? null,
           setItem: async (k, v) => writePrivate(file, JSON.stringify({ ...await read2(), [k]: v }, null, 2) + "\n"),
           removeItem: async (k) => {
-            const { [k]: _gone, ...rest } = await read2();
+            const { [k]: gone, ...rest } = await read2();
+            const current = refreshTokenOf(gone);
+            if (current && rejected.size > 0 && !rejected.has(current)) return;
             if (Object.keys(rest).length === 0) await rm(file, { force: true });
             else await writePrivate(file, JSON.stringify(rest, null, 2) + "\n");
           }
@@ -342,7 +365,7 @@ var init_version = __esm({
   "src/version.ts"() {
     "use strict";
     VERSION = (() => {
-      if (true) return "0.5.10";
+      if (true) return "0.5.11";
       try {
         const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
         return pkg.version ?? "0.0.0";
@@ -15254,9 +15277,9 @@ var require_locks = __commonJS({
       }
     };
     exports.LockAcquireTimeoutError = LockAcquireTimeoutError;
-    var NavigatorLockAcquireTimeoutError = class extends LockAcquireTimeoutError {
+    var NavigatorLockAcquireTimeoutError2 = class extends LockAcquireTimeoutError {
     };
-    exports.NavigatorLockAcquireTimeoutError = NavigatorLockAcquireTimeoutError;
+    exports.NavigatorLockAcquireTimeoutError = NavigatorLockAcquireTimeoutError2;
     var ProcessLockAcquireTimeoutError = class extends LockAcquireTimeoutError {
     };
     exports.ProcessLockAcquireTimeoutError = ProcessLockAcquireTimeoutError;
@@ -15300,7 +15323,7 @@ var require_locks = __commonJS({
               if (exports.internals.debug) {
                 console.log("@supabase/gotrue-js: navigatorLock: not immediately available", name);
               }
-              throw new NavigatorLockAcquireTimeoutError(`Acquiring an exclusive Navigator LockManager lock "${name}" immediately failed`);
+              throw new NavigatorLockAcquireTimeoutError2(`Acquiring an exclusive Navigator LockManager lock "${name}" immediately failed`);
             } else {
               if (exports.internals.debug) {
                 try {
@@ -15348,7 +15371,7 @@ var require_locks = __commonJS({
             if (exports.internals.debug) {
               console.log("@supabase/gotrue-js: navigatorLock: lock was stolen by another request", name);
             }
-            throw new NavigatorLockAcquireTimeoutError(`Lock "${name}" was released because another request stole it`);
+            throw new NavigatorLockAcquireTimeoutError2(`Lock "${name}" was released because another request stole it`);
           }
         }
         throw e;
@@ -22500,6 +22523,63 @@ var init_api = __esm({
   }
 });
 
+// src/supabase/fileLock.ts
+import { mkdir as mkdir3, readFile as readFile3, rm as rm2, stat, utimes, writeFile as writeFile3 } from "node:fs/promises";
+import { dirname as dirname2 } from "node:path";
+async function isStale(path) {
+  try {
+    const age = Date.now() - (await stat(path)).mtimeMs;
+    if (age > STALE_MS) return true;
+    const pid = Number(await readFile3(path, "utf8"));
+    if (!pid) return false;
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return e.code === "ESRCH";
+  }
+}
+async function withFileLock(path, timeoutMs, fn) {
+  const deadline = Date.now() + (timeoutMs === 0 ? 0 : Math.max(timeoutMs, MIN_WAIT_MS));
+  await mkdir3(dirname2(path), { recursive: true, mode: 448 });
+  for (; ; ) {
+    try {
+      await writeFile3(path, String(process.pid), { flag: "wx", mode: 384 });
+      break;
+    } catch (e) {
+      if (!["EEXIST", "EPERM", "EACCES"].includes(e.code ?? "")) throw e;
+    }
+    if (await isStale(path)) {
+      await rm2(path, { force: true }).catch(() => {
+      });
+      continue;
+    }
+    if (Date.now() >= deadline) throw new LockBusy(`la sessione \xE8 in uso da un altro processo di foglio (${path})`);
+    await new Promise((r) => setTimeout(r, 25 + Math.random() * 50));
+  }
+  const beat = setInterval(() => void utimes(path, /* @__PURE__ */ new Date(), /* @__PURE__ */ new Date()).catch(() => {
+  }), BEAT_MS);
+  beat.unref();
+  try {
+    return await fn();
+  } finally {
+    clearInterval(beat);
+    await rm2(path, { force: true }).catch(() => {
+    });
+  }
+}
+var STALE_MS, BEAT_MS, MIN_WAIT_MS, LockBusy;
+var init_fileLock = __esm({
+  "src/supabase/fileLock.ts"() {
+    "use strict";
+    init_dist4();
+    STALE_MS = 2e4;
+    BEAT_MS = 5e3;
+    MIN_WAIT_MS = 6e4;
+    LockBusy = class extends dist_exports.NavigatorLockAcquireTimeoutError {
+    };
+  }
+});
+
 // src/supabase/jsApi.ts
 var jsApi_exports = {};
 __export(jsApi_exports, {
@@ -22507,9 +22587,35 @@ __export(jsApi_exports, {
   createFoglioClient: () => createFoglioClient
 });
 function createFoglioClient(url, anonKey, store, agent) {
-  return createClient(url, anonKey, {
-    auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, storage: store.sessionStorage(agent), storageKey: "foglio-session" }
-  });
+  const rejected = /* @__PURE__ */ new Set();
+  const lockFile = `${store.sessionPath(agent)}.lock`;
+  const watchedFetch = async (input, init) => {
+    const res = await fetch(input, init);
+    if (res.status >= 400 && res.status < 500 && res.status !== 429 && String(input instanceof Request ? input.url : input).includes("grant_type=refresh_token")) {
+      const sent = JSON.parse(String(init?.body ?? "{}")).refresh_token;
+      if (sent) rejected.add(sent);
+    }
+    return res;
+  };
+  const warn = console.warn;
+  console.warn = (...args) => {
+    if (!String(args[0]).includes('"lock" option is deprecated')) warn(...args);
+  };
+  try {
+    return createClient(url, anonKey, {
+      global: { fetch: watchedFetch },
+      auth: {
+        persistSession: true,
+        autoRefreshToken: true,
+        detectSessionInUrl: false,
+        storage: store.sessionStorage(agent, rejected),
+        storageKey: "foglio-session",
+        lock: (_name, timeoutMs, fn) => withFileLock(lockFile, timeoutMs, fn)
+      }
+    });
+  } finally {
+    console.warn = warn;
+  }
 }
 function fail(e, what) {
   if (e.code === "23505") throw new UniqueViolation(`${what}: ${e.message}`, `${e.message} ${e.details ?? ""}`);
@@ -22522,6 +22628,7 @@ var init_jsApi = __esm({
     "use strict";
     init_dist4();
     init_api();
+    init_fileLock();
     PAGE = 500;
     JsApi = class {
       constructor(sb) {
@@ -30523,7 +30630,7 @@ var init_fileStore = __esm({
 
 // src/attachments.ts
 import { createHash as createHash3 } from "node:crypto";
-import { mkdir as mkdir3, readFile as readFile3, writeFile as writeFile3 } from "node:fs/promises";
+import { mkdir as mkdir4, readFile as readFile4, writeFile as writeFile4 } from "node:fs/promises";
 import { join as join3 } from "node:path";
 function supportsAttachments(s2) {
   return typeof s2.putAttachment === "function";
@@ -30545,7 +30652,7 @@ function attachmentsOf(rec) {
 }
 async function readIfExists(path) {
   try {
-    return await readFile3(path);
+    return await readFile4(path);
   } catch (e) {
     if (e.code === "ENOENT") return null;
     throw e;
@@ -30594,8 +30701,8 @@ async function syncAttachments(specsDir, local, remote, opts2) {
           continue;
         }
         const got = await remote.getAttachment(rec.remote_id, a2.name);
-        await mkdir3(attachmentDir(specsDir, rec), { recursive: true });
-        await writeFile3(path, got);
+        await mkdir4(attachmentDir(specsDir, rec), { recursive: true });
+        await writeFile4(path, got);
         rep.downloaded.push(label2);
       }
     }
@@ -30614,7 +30721,7 @@ var init_attachments = __esm({
 
 // src/stores/dirRemote.ts
 import { createHash as createHash4 } from "node:crypto";
-import { mkdir as mkdir4, readdir as readdir2, readFile as readFile4, writeFile as writeFile4 } from "node:fs/promises";
+import { mkdir as mkdir5, readdir as readdir2, readFile as readFile5, writeFile as writeFile5 } from "node:fs/promises";
 import { join as join4 } from "node:path";
 var DirRemote;
 var init_dirRemote = __esm({
@@ -30668,43 +30775,43 @@ var init_dirRemote = __esm({
         }
         const out = [];
         for (const n2 of names.filter((x) => x.endsWith(".json"))) {
-          out.push(JSON.parse(await readFile4(join4(dir, n2), "utf8")));
+          out.push(JSON.parse(await readFile5(join4(dir, n2), "utf8")));
         }
         return out;
       }
       async put(rec) {
         if (!rec.remote_id) throw new Error("il remoto richiede remote_id");
         const dir = join4(this.dir, "records");
-        await mkdir4(dir, { recursive: true });
+        await mkdir5(dir, { recursive: true });
         if (rec["status"] !== "delivered") clearDelivery(rec);
         const file = join4(dir, `${rec.remote_id}.json`);
         try {
-          const prev = await readFile4(file, "utf8");
+          const prev = await readFile5(file, "utf8");
           const old = JSON.parse(prev);
           const hist = join4(this.dir, "history", rec.remote_id);
-          await mkdir4(hist, { recursive: true });
-          await writeFile4(join4(hist, `${old.revision}.json`), prev, "utf8");
+          await mkdir5(hist, { recursive: true });
+          await writeFile5(join4(hist, `${old.revision}.json`), prev, "utf8");
         } catch (e) {
           if (e.code !== "ENOENT") throw e;
         }
-        await writeFile4(file, JSON.stringify(rec, null, 2) + "\n", "utf8");
+        await writeFile5(file, JSON.stringify(rec, null, 2) + "\n", "utf8");
       }
       attPath(remoteId, name) {
         return join4(this.dir, "attachments", remoteId, attachmentFile(name));
       }
       async hasAttachment(remoteId, name, sha256) {
         try {
-          return createHash4("sha256").update(await readFile4(this.attPath(remoteId, name))).digest("hex") === sha256;
+          return createHash4("sha256").update(await readFile5(this.attPath(remoteId, name))).digest("hex") === sha256;
         } catch {
           return false;
         }
       }
       async putAttachment(remoteId, name, data) {
-        await mkdir4(join4(this.dir, "attachments", remoteId), { recursive: true });
-        await writeFile4(this.attPath(remoteId, name), data);
+        await mkdir5(join4(this.dir, "attachments", remoteId), { recursive: true });
+        await writeFile5(this.attPath(remoteId, name), data);
       }
       async getAttachment(remoteId, name) {
-        return readFile4(this.attPath(remoteId, name));
+        return readFile5(this.attPath(remoteId, name));
       }
       /** Liste di lavoro: `lists/<id>.json`, l'ultima scrittura vince. */
       async pullLists() {
@@ -30715,13 +30822,13 @@ var init_dirRemote = __esm({
         } catch {
           return [];
         }
-        return Promise.all(names.filter((n2) => n2.endsWith(".json")).map(async (n2) => JSON.parse(await readFile4(join4(dir, n2), "utf8"))));
+        return Promise.all(names.filter((n2) => n2.endsWith(".json")).map(async (n2) => JSON.parse(await readFile5(join4(dir, n2), "utf8"))));
       }
       async pushList(l) {
         const dir = join4(this.dir, "lists");
-        await mkdir4(dir, { recursive: true });
+        await mkdir5(dir, { recursive: true });
         const { dirty: _d, ...rest } = l;
-        await writeFile4(join4(dir, `${l.id}.json`), JSON.stringify(rest, null, 2) + "\n", "utf8");
+        await writeFile5(join4(dir, `${l.id}.json`), JSON.stringify(rest, null, 2) + "\n", "utf8");
       }
       /** Versioni precedenti di una voce, dalla più vecchia. */
       async history(remoteId) {
@@ -30732,7 +30839,7 @@ var init_dirRemote = __esm({
         } catch {
           return [];
         }
-        const recs = await Promise.all(names.map(async (n2) => JSON.parse(await readFile4(join4(dir, n2), "utf8"))));
+        const recs = await Promise.all(names.map(async (n2) => JSON.parse(await readFile5(join4(dir, n2), "utf8"))));
         return recs.sort((a2, b2) => a2.revision - b2.revision);
       }
     };
@@ -31003,7 +31110,7 @@ var init_mapping = __esm({
 });
 
 // src/supabase/store.ts
-import { createHash as createHash5, randomUUID } from "node:crypto";
+import { createHash as createHash5, randomUUID as randomUUID2 } from "node:crypto";
 var SupabaseStore;
 var init_store2 = __esm({
   "src/supabase/store.ts"() {
@@ -31154,7 +31261,7 @@ var init_store2 = __esm({
         const ctx = await this.context(true);
         const steps = [];
         const step = (s2, ok, detail) => steps.push({ step: s2, ok, ...detail ? { detail } : {} });
-        const id = randomUUID();
+        const id = randomUUID2();
         let wrote = false;
         try {
           const row = await this.api.insertEntry(
@@ -31751,9 +31858,9 @@ __export(archive_exports, {
   SCHEMA_VERSION: () => SCHEMA_VERSION,
   isListKind: () => isListKind
 });
-import { randomUUID as randomUUID2 } from "node:crypto";
-import { mkdir as mkdir5 } from "node:fs/promises";
-import { dirname as dirname2 } from "node:path";
+import { randomUUID as randomUUID3 } from "node:crypto";
+import { mkdir as mkdir6 } from "node:fs/promises";
+import { dirname as dirname3 } from "node:path";
 var SCHEMA_VERSION, DEFAULT_LIST_NAMES, isListKind, ArchiveError, SCHEMA, now, toList, Archive;
 var init_archive = __esm({
   "src/archive/archive.ts"() {
@@ -31819,7 +31926,7 @@ CREATE TABLE IF NOT EXISTS sync_state (remote_id TEXT PRIMARY KEY, revision INTE
       db;
       path;
       static async open(path) {
-        if (path !== ":memory:") await mkdir5(dirname2(path), { recursive: true });
+        if (path !== ":memory:") await mkdir6(dirname3(path), { recursive: true });
         const db = await openDb(path);
         db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 4000; PRAGMA foreign_keys = OFF;");
         db.exec(SCHEMA);
@@ -32135,7 +32242,7 @@ CREATE TABLE IF NOT EXISTS sync_state (remote_id TEXT PRIMARY KEY, revision INTE
         if (dup && dup.id !== o.id) throw new ArchiveError("conflict", `esiste gi\xE0 una lista \xAB${name}\xBB di tipo ${o.kind} in ${o.project}${area ? `/${area}` : ""}`);
         const t = now();
         const position = o.position ?? (this.db.get("SELECT max(position) AS m FROM lists WHERE project = ? AND IFNULL(area, '') = ?", o.project, area ?? "")?.m ?? -1) + 1;
-        const l = { id: o.id ?? randomUUID2(), kind: o.kind, name, project: o.project, area, position, deleted: false, created_at: t, updated_at: t, dirty: true };
+        const l = { id: o.id ?? randomUUID3(), kind: o.kind, name, project: o.project, area, position, deleted: false, created_at: t, updated_at: t, dirty: true };
         this.saveList(l);
         return l;
       }
@@ -32282,18 +32389,18 @@ var init_verify = __esm({
 });
 
 // src/update/update.ts
-import { mkdir as mkdir6, readFile as readFile5, rename, rm as rm2, writeFile as writeFile5 } from "node:fs/promises";
+import { mkdir as mkdir7, readFile as readFile6, rename as rename2, rm as rm3, writeFile as writeFile6 } from "node:fs/promises";
 import { join as join5 } from "node:path";
 async function readState(d) {
   try {
-    return JSON.parse(await readFile5(join5(d.dir, "state.json"), "utf8"));
+    return JSON.parse(await readFile6(join5(d.dir, "state.json"), "utf8"));
   } catch {
     return {};
   }
 }
 async function writeState(d, s2) {
-  await mkdir6(d.dir, { recursive: true });
-  await writeFile5(statePath(d), JSON.stringify(s2, null, 2) + "\n", "utf8");
+  await mkdir7(d.dir, { recursive: true });
+  await writeFile6(statePath(d), JSON.stringify(s2, null, 2) + "\n", "utf8");
 }
 function checkDue(s2, now2) {
   if (!s2.checkedAt) return true;
@@ -32349,9 +32456,9 @@ async function checkAndStage(d) {
     let staged;
     if (compareVersions(latest.version, d.version) > 0) {
       const file = await downloadVerified(d, latest);
-      await mkdir6(d.dir, { recursive: true });
-      await writeFile5(stagedFile(d), file);
-      await writeFile5(stagedMeta(d), JSON.stringify({ version: latest.version, sha256: latest.sha256, signature: latest.signature }) + "\n", "utf8");
+      await mkdir7(d.dir, { recursive: true });
+      await writeFile6(stagedFile(d), file);
+      await writeFile6(stagedMeta(d), JSON.stringify({ version: latest.version, sha256: latest.sha256, signature: latest.signature }) + "\n", "utf8");
       staged = latest.version;
     }
     await writeState(d, state);
@@ -32366,8 +32473,8 @@ async function checkAndStage(d) {
 }
 async function readStaged(d) {
   try {
-    const meta = JSON.parse(await readFile5(stagedMeta(d), "utf8"));
-    return { meta, file: await readFile5(stagedFile(d)) };
+    const meta = JSON.parse(await readFile6(stagedMeta(d), "utf8"));
+    return { meta, file: await readFile6(stagedFile(d)) };
   } catch {
     return void 0;
   }
@@ -32376,15 +32483,15 @@ async function install(d, file, meta) {
   const target = d.installPath;
   const tmp = `${target}.${process.pid}.tmp`;
   try {
-    await writeFile5(tmp, file);
-    await rename(tmp, target);
-    await rm2(`${target}.new`, { force: true });
-    await rm2(`${target}.new.json`, { force: true });
+    await writeFile6(tmp, file);
+    await rename2(tmp, target);
+    await rm3(`${target}.new`, { force: true });
+    await rm3(`${target}.new.json`, { force: true });
     return "installed";
   } catch {
-    await rm2(tmp, { force: true }).catch(() => void 0);
-    await writeFile5(`${target}.new`, file);
-    await writeFile5(`${target}.new.json`, JSON.stringify(meta) + "\n", "utf8");
+    await rm3(tmp, { force: true }).catch(() => void 0);
+    await writeFile6(`${target}.new`, file);
+    await writeFile6(`${target}.new.json`, JSON.stringify(meta) + "\n", "utf8");
     return "pending";
   }
 }
@@ -32393,8 +32500,8 @@ async function applyStaged(d) {
   const s2 = await readStaged(d);
   if (!s2) return {};
   const drop = async () => {
-    await rm2(stagedFile(d), { force: true });
-    await rm2(stagedMeta(d), { force: true });
+    await rm3(stagedFile(d), { force: true });
+    await rm3(stagedMeta(d), { force: true });
   };
   if (compareVersions(s2.meta.version, d.version) <= 0) {
     await drop();
@@ -32415,20 +32522,20 @@ async function swapPending(d) {
   let meta;
   let file;
   try {
-    meta = JSON.parse(await readFile5(`${target}.new.json`, "utf8"));
-    file = await readFile5(`${target}.new`);
+    meta = JSON.parse(await readFile6(`${target}.new.json`, "utf8"));
+    file = await readFile6(`${target}.new`);
   } catch {
     return {};
   }
   const bad = verifyRelease(file, meta, d.publicKey);
   if (bad || compareVersions(meta.version, d.version) <= 0) {
-    await rm2(`${target}.new`, { force: true });
-    await rm2(`${target}.new.json`, { force: true });
+    await rm3(`${target}.new`, { force: true });
+    await rm3(`${target}.new.json`, { force: true });
     return bad ? { refused: bad } : {};
   }
   try {
-    await rename(`${target}.new`, target);
-    await rm2(`${target}.new.json`, { force: true });
+    await rename2(`${target}.new`, target);
+    await rm3(`${target}.new.json`, { force: true });
     return { applied: meta.version };
   } catch {
     return {};
@@ -32446,8 +32553,8 @@ async function selfUpdate(d, o = {}) {
   }
   const file = await downloadVerified(d, latest);
   const how = await install(d, file, { version: latest.version, sha256: latest.sha256, signature: latest.signature });
-  await rm2(stagedFile(d), { force: true });
-  await rm2(stagedMeta(d), { force: true });
+  await rm3(stagedFile(d), { force: true });
+  await rm3(stagedMeta(d), { force: true });
   return { ...base, status: how === "installed" ? "updated" : "pending", ...how === "pending" ? { note: "il file \xE8 in uso: sar\xE0 scambiato al prossimo avvio" } : {} };
 }
 function updateText(r) {
@@ -32528,9 +32635,9 @@ async function onStartup(d, o) {
   }
   let state = await readState(u);
   if (!disabled && checkDue(state, u.now())) {
-    const { mkdir: mkdir12, writeFile: writeFile10 } = await import("node:fs/promises");
-    await mkdir12(u.dir, { recursive: true }).catch(() => void 0);
-    await writeFile10(join6(u.dir, "state.json"), JSON.stringify({ ...state, checkedAt: u.now().toISOString() }, null, 2) + "\n", "utf8").catch(() => void 0);
+    const { mkdir: mkdir13, writeFile: writeFile11 } = await import("node:fs/promises");
+    await mkdir13(u.dir, { recursive: true }).catch(() => void 0);
+    await writeFile11(join6(u.dir, "state.json"), JSON.stringify({ ...state, checkedAt: u.now().toISOString() }, null, 2) + "\n", "utf8").catch(() => void 0);
     try {
       d.spawnCheck();
     } catch {
@@ -34170,12 +34277,12 @@ var init_pushing = __esm({
 });
 
 // src/sync.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
-import { mkdir as mkdir7, readFile as readFile6, writeFile as writeFile6 } from "node:fs/promises";
-import { dirname as dirname3 } from "node:path";
+import { randomUUID as randomUUID4 } from "node:crypto";
+import { mkdir as mkdir8, readFile as readFile7, writeFile as writeFile7 } from "node:fs/promises";
+import { dirname as dirname4 } from "node:path";
 async function saveState(path, state) {
-  await mkdir7(dirname3(path), { recursive: true });
-  await writeFile6(path, JSON.stringify(state, null, 2) + "\n", "utf8");
+  await mkdir8(dirname4(path), { recursive: true });
+  await writeFile7(path, JSON.stringify(state, null, 2) + "\n", "utf8");
 }
 function inScope(r, f2) {
   if (f2.project !== void 0 && r["project"] !== f2.project) return false;
@@ -34254,7 +34361,7 @@ async function apply(a2, local, remote, state, existing, opts2, resolve5, report
       let rec = a2.remote;
       if (clash) {
         if (!clash.remote_id) {
-          const renamed = { ...clash, remote_id: randomUUID3() };
+          const renamed = { ...clash, remote_id: randomUUID4() };
           renamed.id = await freeLabel(clash, remote, existing) ?? `${clash.id}-${renamed.remote_id.slice(0, 8)}`;
           await local.remove(clash);
           await local.put(renamed);
@@ -34318,7 +34425,7 @@ async function apply(a2, local, remote, state, existing, opts2, resolve5, report
       const prevRev = a2.remote?.revision ?? state.entries[a2.local.remote_id ?? ""]?.revision ?? 0;
       const sent = {
         ...a2.local,
-        remote_id: a2.local.remote_id ?? randomUUID3(),
+        remote_id: a2.local.remote_id ?? randomUUID4(),
         revision: prevRev + 1,
         updated_at: now2,
         updated_by: opts2.by
@@ -34604,7 +34711,7 @@ var init_context = __esm({
 
 // src/commands/deliver.ts
 import { createHash as createHash7 } from "node:crypto";
-import { readFile as readFile7 } from "node:fs/promises";
+import { readFile as readFile8 } from "node:fs/promises";
 import { resolve as resolve2 } from "node:path";
 async function gather(ctx, o) {
   if (o.tag.length === 0) throw new CliError("invalid", "manca il tema: `foglio gather --tag <tema>`");
@@ -34745,7 +34852,7 @@ async function deliver(ctx, o) {
   let hash = o.hash?.trim() || void 0;
   if (o.hashOf !== void 0) {
     try {
-      hash = createHash7("sha256").update(await readFile7(resolve2(o.hashOf))).digest("hex");
+      hash = createHash7("sha256").update(await readFile8(resolve2(o.hashOf))).digest("hex");
     } catch (e) {
       throw new CliError("invalid", `non riesco a leggere ${o.hashOf} per l'impronta: ${e.message}`);
     }
@@ -34863,7 +34970,7 @@ var init_deliver = __esm({
 });
 
 // src/commands/write.ts
-import { randomUUID as randomUUID4 } from "node:crypto";
+import { randomUUID as randomUUID5 } from "node:crypto";
 function statusField(kind) {
   return kind === "test" ? "execution_status" : "status";
 }
@@ -34999,7 +35106,7 @@ function addSync(ctx, kind, f2) {
     const taken = archive.db.get("SELECT count(*) AS n FROM entries WHERE key = ?", isDocument({ kind }) ? `doc:${id}` : `${kind}:${id}`).n;
     if (taken) throw new CliError("conflict", `l'id ${id} \xE8 gi\xE0 usato da un'altra voce di tipo ${kind}`);
   } else id = nextId(archive, kind);
-  const rec = { kind, id, revision: 0, remote_id: randomUUID4() };
+  const rec = { kind, id, revision: 0, remote_id: randomUUID5() };
   if (kind === "todo" || kind === "decision" || kind === "question" || kind === "report") rec["status"] = "open";
   if (kind === "test") rec["execution_status"] = "to_run";
   rec["created_at"] = stamp(ctx);
@@ -36497,9 +36604,9 @@ ${RULES2}${SKILL_END}
 });
 
 // src/setup/setupAi.ts
-import { mkdir as mkdir8, readFile as readFile8, writeFile as writeFile7 } from "node:fs/promises";
+import { mkdir as mkdir9, readFile as readFile9, writeFile as writeFile8 } from "node:fs/promises";
 import { homedir as homedir2 } from "node:os";
-import { dirname as dirname4, join as join7, resolve as resolve3 } from "node:path";
+import { dirname as dirname5, join as join7, resolve as resolve3 } from "node:path";
 function foglioCommand(argv1 = process.argv[1], execPath = process.execPath) {
   if (argv1 && (/[\\/]cli\.js$/.test(argv1) || /[\\/]foglio\.mjs$/.test(argv1))) return { command: execPath, args: [argv1] };
   return { command: "foglio", args: [] };
@@ -36517,7 +36624,7 @@ function protectedPaths(env = process.env, extra = []) {
 }
 async function readJson2(file) {
   try {
-    const text = await readFile8(file, "utf8");
+    const text = await readFile9(file, "utf8");
     if (text.trim() === "") return {};
     return JSON.parse(text);
   } catch (e) {
@@ -36531,15 +36638,15 @@ async function editJson(file, what, dryRun, edit) {
   edit(doc);
   const changed2 = JSON.stringify(doc) !== JSON.stringify(cur ?? void 0);
   if (changed2 && !dryRun) {
-    await mkdir8(dirname4(file), { recursive: true });
-    await writeFile7(file, JSON.stringify(doc, null, 2) + "\n", "utf8");
+    await mkdir9(dirname5(file), { recursive: true });
+    await writeFile8(file, JSON.stringify(doc, null, 2) + "\n", "utf8");
   }
   return { file, what, changed: changed2 };
 }
 async function editBlock(file, what, dryRun, block, begin = BEGIN, end = END) {
   let cur;
   try {
-    cur = await readFile8(file, "utf8");
+    cur = await readFile9(file, "utf8");
   } catch (e) {
     if (e.code !== "ENOENT") throw e;
   }
@@ -36556,23 +36663,23 @@ async function editBlock(file, what, dryRun, block, begin = BEGIN, end = END) {
 ${block}`;
   const changed2 = next !== cur;
   if (changed2 && !dryRun) {
-    await mkdir8(dirname4(file), { recursive: true });
-    await writeFile7(file, next, "utf8");
+    await mkdir9(dirname5(file), { recursive: true });
+    await writeFile8(file, next, "utf8");
   }
   return { file, what, changed: changed2 };
 }
 async function writeOwned(file, content, what, dryRun) {
   let cur;
   try {
-    cur = await readFile8(file, "utf8");
+    cur = await readFile9(file, "utf8");
   } catch (e) {
     if (e.code !== "ENOENT") throw e;
   }
   if (cur !== void 0 && !cur.includes(SKILL_MARK)) return { file, what: `${what}: esiste gi\xE0 un file non gestito da setup-ai, non lo tocco`, changed: false };
   const changed2 = cur !== content;
   if (changed2 && !dryRun) {
-    await mkdir8(dirname4(file), { recursive: true });
-    await writeFile7(file, content, "utf8");
+    await mkdir9(dirname5(file), { recursive: true });
+    await writeFile8(file, content, "utf8");
   }
   return { file, what, changed: changed2 };
 }
@@ -36818,7 +36925,7 @@ __export(adopt_exports, {
   adoptLocal: () => adoptLocal,
   adoptText: () => adoptText
 });
-import { randomUUID as randomUUID5 } from "node:crypto";
+import { randomUUID as randomUUID6 } from "node:crypto";
 async function adoptLocal(local, target, o = {}) {
   const src = (await local.list()).filter((r) => !r["system"]);
   const rep = { adopted: 0, skipped: 0, deleted: 0, renamed: [], before: 0, after: 0, dryRun: o.dryRun === true, ...o.project ? { project: o.project } : {} };
@@ -36856,7 +36963,7 @@ async function adoptLocal(local, target, o = {}) {
   const fresh = [];
   for (const x of planned) {
     if (!x.rec.remote_id) fresh.push(x.rec);
-    x.rec = { ...x.rec, remote_id: x.rec.remote_id ?? randomUUID5() };
+    x.rec = { ...x.rec, remote_id: x.rec.remote_id ?? randomUUID6() };
   }
   const ours = [...src.filter((r) => r.deleted !== true && typeof r.remote_id === "string" && !planned.some((x) => x.rec.id === r.id && x.rec.kind === r.kind)).map((r) => r.remote_id), ...planned.map((x) => x.rec.remote_id)];
   const inTarget = () => ours.filter((rid) => target.db.get("SELECT count(*) AS n FROM entries WHERE remote_id = ?", rid).n > 0).length;
@@ -36960,9 +37067,9 @@ var init_run = __esm({
 
 // src/watch.ts
 import { watch as fsWatch } from "node:fs";
-import { mkdir as mkdir9 } from "node:fs/promises";
+import { mkdir as mkdir10 } from "node:fs/promises";
 async function watch(ctx, o) {
-  await mkdir9(ctx.specsDir, { recursive: true });
+  await mkdir10(ctx.specsDir, { recursive: true });
   let chain = Promise.resolve();
   const enqueue = (job) => {
     chain = chain.then(job).catch((e) => o.onError?.(e));
@@ -37260,12 +37367,12 @@ var init_use = __esm({
 // src/setup/uninstall.ts
 import { spawn as spawn2, spawnSync as spawnSync2 } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readFile as readFile9, readdir as readdir3, rm as rm3, rmdir, unlink, writeFile as writeFile8 } from "node:fs/promises";
+import { readFile as readFile10, readdir as readdir3, rm as rm4, rmdir, unlink, writeFile as writeFile9 } from "node:fs/promises";
 import { homedir as homedir3 } from "node:os";
-import { basename as basename3, dirname as dirname5, join as join8, resolve as resolve4 } from "node:path";
+import { basename as basename3, dirname as dirname6, join as join8, resolve as resolve4 } from "node:path";
 async function read(file) {
   try {
-    return await readFile9(file, "utf8");
+    return await readFile10(file, "utf8");
   } catch (e) {
     if (e.code === "ENOENT") return void 0;
     throw e;
@@ -37298,7 +37405,7 @@ async function stripFile(file, blocks) {
   }
   if (!touched) return false;
   if (next.trim() === "") await unlink(file);
-  else await writeFile8(file, next.replace(/\s*$/, "\n"), "utf8");
+  else await writeFile9(file, next.replace(/\s*$/, "\n"), "utf8");
   return true;
 }
 async function has(file, ...needles) {
@@ -37377,7 +37484,7 @@ async function planUninstall(o, deps) {
     run: async () => {
       if (!await has(openCodeSkill, SKILL_MARK)) return;
       await unlink(openCodeSkill);
-      await rmdir(dirname5(openCodeSkill)).catch(() => void 0);
+      await rmdir(dirname6(openCodeSkill)).catch(() => void 0);
     }
   });
   const skill = join8(home, ".claude", "skills", "foglio", "SKILL.md");
@@ -37388,7 +37495,7 @@ async function planUninstall(o, deps) {
     run: async () => {
       if (!await has(skill, SKILL_MARK)) return;
       await unlink(skill);
-      await rmdir(dirname5(skill)).catch(() => void 0);
+      await rmdir(dirname6(skill)).catch(() => void 0);
     }
   });
   const settings = join8(home, ".claude", "settings.json");
@@ -37443,11 +37550,11 @@ async function planUninstall(o, deps) {
       target: profile,
       needed: existsSync(profile),
       ...unsent > 0 ? { warning: `${unsent} voci non ancora inviate al cloud andrebbero perse: prima \`foglio push\`, oppure usa --keep-data` } : {},
-      run: async () => rm3(profile, { recursive: true, force: true })
+      run: async () => rm4(profile, { recursive: true, force: true })
     });
   }
   if (o.installPath && basename3(o.installPath) === "foglio.mjs") {
-    const dir = dirname5(o.installPath);
+    const dir = dirname6(o.installPath);
     steps.push({ what: "voce nel PATH dell'utente", target: dir, needed: true, run: () => deps.removeFromPath(dir) });
     steps.push({ what: "CLI installata", target: dir, needed: true, run: () => deps.removeInstallDir(dir) });
   } else {
@@ -37500,7 +37607,7 @@ function realUninstallDeps(env = process.env) {
         const f2 = join8(homedir3(), rc);
         const cur = await read(f2);
         if (cur === void 0 || !cur.includes("# foglio")) continue;
-        await writeFile8(f2, cur.split("\n").filter((l) => !l.trimEnd().endsWith("# foglio")).join("\n"), "utf8");
+        await writeFile9(f2, cur.split("\n").filter((l) => !l.trimEnd().endsWith("# foglio")).join("\n"), "utf8");
       }
     },
     removeInstallDir: async (dir) => {
@@ -37509,7 +37616,7 @@ function realUninstallDeps(env = process.env) {
         child.unref();
         return;
       }
-      await rm3(dir, { recursive: true, force: true });
+      await rm4(dir, { recursive: true, force: true });
     }
   };
 }
@@ -37599,7 +37706,7 @@ __export(discard_exports, {
   discard: () => discard,
   discardText: () => discardText
 });
-import { appendFile, mkdir as mkdir10 } from "node:fs/promises";
+import { appendFile, mkdir as mkdir11 } from "node:fs/promises";
 import { join as join9 } from "node:path";
 async function discard(archive, o) {
   const ids = o.ids ?? [];
@@ -37653,7 +37760,7 @@ async function discard(archive, o) {
   if (!o.yes) throw new CliError("invalid", `l'eliminazione \xE8 definitiva: ${entries.length} voci (${entries.slice(0, 6).map((e) => e.id).join(", ")}${entries.length > 6 ? ", \u2026" : ""}). Rilancia con --yes per confermare (--dry-run elenca id e titoli).`);
   const at = (o.now?.() ?? /* @__PURE__ */ new Date()).toISOString();
   const dir = userDir(o.env ?? process.env);
-  await mkdir10(dir, { recursive: true });
+  await mkdir11(dir, { recursive: true });
   await appendFile(join9(dir, "discarded.log"), entries.map((e) => JSON.stringify({ at, id: e.id, kind: e.kind, title: e.title, ...e.project ? { project: e.project } : {} })).join("\n") + "\n", "utf8");
   const lists = new Set(chosen.map((r) => r["list"]).filter((l) => typeof l === "string"));
   for (const r of chosen) await archive.remove(r);
@@ -37854,7 +37961,7 @@ __export(dispatch_exports, {
   readInput: () => readInput,
   runLocal: () => runLocal
 });
-import { readFile as readFile10 } from "node:fs/promises";
+import { readFile as readFile11 } from "node:fs/promises";
 function normalize(values) {
   return Object.fromEntries(Object.entries(values).map(([k, v]) => [k.replace(/-/g, "_"), v]));
 }
@@ -37864,7 +37971,7 @@ async function readBody(p, readStdin2) {
   if (typeof p["body"] === "string") return p["body"];
   if (typeof file !== "string") return void 0;
   try {
-    return (file === "-" ? await readStdin2() : await readFile10(file, "utf8")).replace(/\s+$/, "");
+    return (file === "-" ? await readStdin2() : await readFile11(file, "utf8")).replace(/\s+$/, "");
   } catch (e) {
     throw new CliError("invalid", `non riesco a leggere ${file}: ${e.message}`);
   }
@@ -37872,7 +37979,7 @@ async function readBody(p, readStdin2) {
 async function readJsonAny(file) {
   let text;
   try {
-    text = file === "-" ? await stdinText() : await readFile10(file, "utf8");
+    text = file === "-" ? await stdinText() : await readFile11(file, "utf8");
   } catch (e) {
     throw new CliError("invalid", `non riesco a leggere ${file}: ${e.message}`);
   }
@@ -37885,7 +37992,7 @@ async function readJsonAny(file) {
 async function readInput(file) {
   let text;
   try {
-    text = file === "-" ? await stdinText() : await readFile10(file, "utf8");
+    text = file === "-" ? await stdinText() : await readFile11(file, "utf8");
   } catch (e) {
     throw new CliError("invalid", `non riesco a leggere ${file}: ${e.message}`);
   }
@@ -38248,8 +38355,8 @@ __export(transfer_exports, {
   importDir: () => importDir,
   importText: () => importText
 });
-import { mkdir as mkdir11, readFile as readFile11, readdir as readdir4, writeFile as writeFile9 } from "node:fs/promises";
-import { basename as basename4, dirname as dirname6, join as join11, relative } from "node:path";
+import { mkdir as mkdir12, readFile as readFile12, readdir as readdir4, writeFile as writeFile10 } from "node:fs/promises";
+import { basename as basename4, dirname as dirname7, join as join11, relative } from "node:path";
 async function walk(dir, root = dir) {
   const out = [];
   for (const e of await readdir4(dir, { withFileTypes: true })) {
@@ -38279,7 +38386,7 @@ async function importDir(archive, dir, o = {}) {
   for (const file of files) {
     const rel = posix(relative(dir, file));
     try {
-      const text = await readFile11(file, "utf8");
+      const text = await readFile12(file, "utf8");
       if (file.endsWith(".jsonl")) {
         const wl = parseWorklist(text, rel);
         rep.jsonlFiles++;
@@ -38344,7 +38451,7 @@ function docFromFile(text, file, rel, o) {
   rec["project"] = o.project ?? str4(rec["project"]) ?? str4(rec["application"]) ?? "Importati";
   let area = str4(rec["area"]) ?? str4(rec["module"]);
   if (!area && o.areaFromDirs) {
-    const parts = posix(dirname6(rel)).split("/").filter((p) => p && p !== ".");
+    const parts = posix(dirname7(rel)).split("/").filter((p) => p && p !== ".");
     if (parts.length) area = parts.slice(0, 3).join("/");
   }
   if (area) rec["area"] = area;
@@ -38358,21 +38465,21 @@ async function exportTo(archive, dir, o = {}) {
   const recs = (await archive.list()).filter((r) => r.deleted !== true && (o.project === void 0 || String(r["project"] ?? "").toLowerCase() === o.project.toLowerCase()));
   const lists = /* @__PURE__ */ new Map();
   const files = [];
-  await mkdir11(join11(dir, "notes"), { recursive: true });
+  await mkdir12(join11(dir, "notes"), { recursive: true });
   for (const r of recs) {
     const out = toCapomastro(r);
     if (isListKind(r.kind)) {
       lists.set(out.kind, [...lists.get(out.kind) ?? [], out]);
     } else {
       const f2 = join11("notes", `${safeName(out.id)}.md`);
-      await writeFile9(join11(dir, f2), serializeNote(out), "utf8");
+      await writeFile10(join11(dir, f2), serializeNote(out), "utf8");
       files.push(posix(f2));
     }
   }
   const NAMES = { decision: "decisions.jsonl" };
   for (const [kind, items] of lists) {
     const f2 = NAMES[kind] ?? `${kind}.jsonl`;
-    await writeFile9(join11(dir, f2), serializeWorklist({ head: { format: WORKLIST_FORMAT, version: WORKLIST_VERSION, kind }, items }), "utf8");
+    await writeFile10(join11(dir, f2), serializeWorklist({ head: { format: WORKLIST_FORMAT, version: WORKLIST_VERSION, kind }, items }), "utf8");
     files.push(f2);
   }
   return { dir, files: files.sort(), entries: recs.length };

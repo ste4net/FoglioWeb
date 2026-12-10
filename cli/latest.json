@@ -1,9 +1,9 @@
 {
-  "version": "0.5.10",
+  "version": "0.5.11",
   "min_supported": "0.1.0",
   "file": "foglio.mjs",
-  "sha256": "e104e3297d2843fceec93e233e0b843105b1d91e3c9502f241d6d7b31323a9cb",
-  "signature": "JTEygCvsMdt+i+7powR3veeegZ3eMXmPLVX20sX9wQwuQlTqAIFAKj+WMMwfXmGtVhRwBhXg3POZ54KG9EHpBQ==",
-  "released_at": "2026-11-24T10:14:31.622Z",
+  "sha256": "978fae4c44b88fcbb7260dcb9b888a45e503693b9b3a4d496ae6ba9dcacde71d",
+  "signature": "lESKNfD1ai4P1AdlUZx7YMWI0thtiHWN2mrXowf6FnOrTFJXCZwie2TgQWMDvs4NbKW394NXN2xh3oqBf0SnCw==",
+  "released_at": "2026-12-10T08:05:49.091Z",
   "notes": "Supporto OpenCode: MCP, AGENTS.md e skill tramite setup-ai --opencode."
 }
